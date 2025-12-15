@@ -85,8 +85,12 @@ if uploaded_file is not None:
     st.title("weekly activity map")
     user_heatmap = helper.activity_heatmap(selected_user, df)
     fig, ax = plt.subplots()
-    axis = sns.heatmap(user_heatmap)
-    st.pyplot(fig)
+    if not user_heatmap.empty:
+        fig, ax = plt.subplots()
+        sns.heatmap(user_heatmap, ax=ax)
+        st.pyplot(fig)
+    else:
+        st.warning("Not enough data to display heatmap.")
 
     if selected_user == "Overall":
         st.header('Most Busy Users')
@@ -132,6 +136,17 @@ if uploaded_file is not None:
           st.dataframe(emoji_df)
     with col2:
      fig, ax = plt.subplots()
-     ax.pie(emoji_df[1].head() ,labels = emoji_df[0].head() ,autopct='%0.2f%%')
-     st.pyplot(fig)
+     
+    if not emoji_df.empty:
+        fig, ax = plt.subplots()
+
+        ax.pie(
+            emoji_df.iloc[:, 1].head(),
+            labels=emoji_df.iloc[:, 0].head(),
+            autopct='%0.2f%%'
+        )
+
+        st.pyplot(fig)
+    else:
+        st.warning("No emoji data available.")
 
