@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.idea/
+.venv/
+venv/
+.env
+
+# Chat exports and contact cards. These are private conversations and other
+# people's phone numbers -- this repo is public.
+WhatsApp Chat with */
+*.vcf
+WhatsApp Chat with *.txt
