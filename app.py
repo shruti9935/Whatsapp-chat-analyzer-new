@@ -4,9 +4,12 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import streamlit as st
 
+import agents
 import chatbot
 import helper
 import preprocessor
+from privacy import Redactor
+from tools import ChatTools
 
 st.set_page_config(
     page_title="WhatsApp Chat Analyzer",
@@ -106,11 +109,23 @@ def chat_index(chat_id, _text):
     return chatbot.build_index(load_chat(chat_id, _text))
 
 
-@st.cache_data(show_spinner="Preparing the chatbot...", max_entries=2)
-def chat_facts(chat_id, _text, _bundle):
-    # _bundle is the Overall aggregates the dashboard already computed; passing
-    # them in saves recomputing 1.9s of identical numbers for the model.
-    return chatbot.facts(load_chat(chat_id, _text), _bundle)
+@st.cache_resource(show_spinner="Embedding the chat for semantic search...",
+                   max_entries=4)
+def semantic_index(chat_id, _text, privacy_on, mask_names):
+    """Chroma index of conversation windows, or None if embedding fails.
+
+    Keyed on the privacy settings because the text is redacted before it is
+    embedded -- switching privacy mode must not reuse an unredacted index.
+    """
+    from vector_store import VectorStore, gemini_embedder
+
+    df = load_chat(chat_id, _text)
+    redactor = Redactor(df['user'].unique(), privacy_on, mask_names)
+    try:
+        return VectorStore(gemini_embedder(chatbot.client())).build(
+            df, redact=redactor.redact, label=redactor.user_label)
+    except Exception:            # quota, network, model name: keep keyword search
+        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -340,17 +355,55 @@ SUGGESTIONS = [
     ("Tone", "How has the tone of our conversation changed over time?"),
 ]
 
+def trace_label(trace):
+    """'Stats agent, Search agent · 4 tool calls' for the collapsed trace."""
+    used = []
+    for event in trace:
+        if event['kind'] == 'delegate' and event['tool'] not in used:
+            used.append(event['tool'])
+    calls = sum(1 for e in trace if e['kind'] == 'tool' and e['agent'] != 'Orchestrator')
+    return "🧭 %s · %d tool call%s" % (', '.join(used) or 'Orchestrator only',
+                                       calls, '' if calls == 1 else 's')
+
+
+def render_trace(trace):
+    """Which agent did what, in order."""
+    for event in trace:
+        if event['kind'] == 'delegate':
+            st.markdown("**Orchestrator → %s**: %s" % (event['tool'], event['args']['task']))
+        elif event['kind'] == 'tool' and event['agent'] != 'Orchestrator':
+            args = ', '.join('%s=%r' % kv for kv in event['args'].items())
+            st.markdown("&nbsp;&nbsp;🔧 `%s(%s)` → %s *(%d ms)*"
+                        % (event['tool'], args, event['result'], event['ms']))
+        elif event['kind'] == 'answer' and event['agent'] != 'Orchestrator':
+            st.caption("%s answered" % event['agent'])
+
+
 EMPTY_REPLY = ("_The model returned an empty answer — that usually means the question "
                "tripped a safety filter. Try rephrasing it._")
 
 with chat:
     st.markdown(
         "<div class='panel-title'>💬 Ask your chat</div>"
-        "<div class='panel-sub'>Grounded in %s messages</div>" % f"{len(df):,}",
+        "<div class='panel-sub'>Multi-agent · %s messages</div>" % f"{len(df):,}",
         unsafe_allow_html=True,
     )
 
-    transcript = st.container(height=CHAT_HEIGHT, border=True)
+    opt_privacy, opt_names, opt_semantic = st.columns(3)
+    privacy_on = opt_privacy.toggle(
+        "Privacy mode", value=True,
+        help="Replace phone numbers and emails with [phone] / [email] before "
+             "anything is sent to Gemini.")
+    mask_names = opt_names.toggle(
+        "Mask names", value=False, disabled=not privacy_on,
+        help="Show participants to the model as Person 1, Person 2... Names are "
+             "put back in the answer on your screen only.") and privacy_on
+    use_semantic = opt_semantic.toggle(
+        "Semantic search", value=True,
+        help="Embed up to 1,500 conversation windows with Gemini on the first "
+             "question. Off: keyword search only, nothing embedded.")
+
+    transcript = st.container(height=CHAT_HEIGHT - 45, border=True)
     log = st.session_state.setdefault('chat_log', [])
     has_key = bool(chatbot.api_key())
 
@@ -362,12 +415,17 @@ with chat:
         )
     elif not log:
         transcript.chat_message("assistant").markdown(
-            "I've read all %s messages and computed the statistics on the left. "
-            "Ask me anything about this conversation." % f"{len(df):,}"
+            "Ask anything about these %s messages. An orchestrator hands your "
+            "question to Stats, Search and Summary agents, and the answer cites "
+            "the messages it used." % f"{len(df):,}"
         )
 
     for turn in log:
-        transcript.chat_message(turn['role']).markdown(turn['content'])
+        with transcript.chat_message(turn['role']):
+            if turn.get('trace'):
+                with st.expander(trace_label(turn['trace'])):
+                    render_trace(turn['trace'])
+            st.markdown(turn['content'])
 
     sugg_cols = st.columns(len(SUGGESTIONS))
     for col, (label, prompt) in zip(sugg_cols, SUGGESTIONS):
@@ -386,46 +444,41 @@ with chat:
     if question and has_key:
         transcript.chat_message("user").markdown(question)
 
-        # Built on demand, not at upload. Warming them eagerly took first paint
-        # of the dashboard from 5.5s to 11.1s to save 2.5s on a question the
-        # user may never ask; the charts are what they came for. Both are
-        # cached, so only the first question pays, behind its own spinner.
-        overall = (result if selected_user == "Overall"
-                   else analyse(chat_id, data, "Overall"))
+        # Built on demand, not at upload: the charts are what most people came
+        # for. Both indexes are cached, so only the first question pays.
         index = chat_index(chat_id, data)
-        known = chat_facts(chat_id, data, overall)
-
-        streamed = []
-
-        def tee(source):
-            """Keep a copy of what streamed, so a failure mid-answer keeps it."""
-            for piece in source:
-                streamed.append(piece)
-                yield piece
+        store = (semantic_index(chat_id, data, privacy_on, mask_names)
+                 if use_semantic else None)
+        redactor = Redactor(df['user'].unique(), privacy_on, mask_names)
+        team = agents.ChatAgents(
+            ChatTools(df, index=index, vector_store=store,
+                      user_label=redactor.user_label),
+            agents.GeminiLLM(chatbot.client()),
+            redactor,
+        )
 
         with transcript.chat_message("assistant"):
-            failed = False
-            try:
-                reply = st.write_stream(tee(chatbot.answer_stream(
-                    index,
-                    question,
-                    # Failed turns are not answers; replaying them to the model
-                    # as its own words only teaches it to repeat them.
-                    [t for t in log if not t.get('error')],
-                    known,
-                )))
-            except Exception as exc:            # network, auth, quota, SDK
-                failed = True
-                partial = "".join(streamed).strip()
-                reply = ("%s\n\n⚠️ %s" % (partial, exc)) if partial else "⚠️ %s" % exc
-                st.error(str(exc))
+            failed, trace = False, []
+            with st.status("Agents working...", expanded=False) as status:
+                try:
+                    reply, trace = team.ask(
+                        question,
+                        # Failed turns are not answers; replaying them to the
+                        # model as its own words only teaches it to repeat them.
+                        [t for t in log if not t.get('error')],
+                    )
+                    status.update(label=trace_label(trace), state="complete")
+                except Exception as exc:        # network, auth, quota, SDK
+                    failed, reply = True, "⚠️ " + chatbot.friendly_error(exc)
+                    status.update(label="Failed", state="error")
+                render_trace(trace)
 
-            if not str(reply).strip():
-                failed = True
-                reply = EMPTY_REPLY
-                st.markdown(reply)
+            if not str(reply).strip() or reply == '(no answer)':
+                failed, reply = True, EMPTY_REPLY
+            st.markdown(reply)
 
         # The question is tagged too, so a failed exchange drops as a pair --
         # filtering only the reply left the model a question nobody answered.
         log.append({'role': 'user', 'content': question, 'error': failed})
-        log.append({'role': 'assistant', 'content': reply, 'error': failed})
+        log.append({'role': 'assistant', 'content': reply, 'error': failed,
+                    'trace': trace})

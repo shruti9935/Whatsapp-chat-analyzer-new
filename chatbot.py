@@ -1,16 +1,9 @@
-"""Question answering over a parsed WhatsApp export.
+"""Retrieval and the Gemini client, shared by the agents and the MCP server.
 
-A 205k-message chat is far too big to hand to a model on every question, so a
-question is answered from two things instead:
-
-  * a compact FACTS block -- the same aggregates the dashboard already computes,
-    which is what most questions ("who talks more", "busiest month") actually
-    need, and which the model must not recompute by eye; and
-  * EXCERPTS -- the handful of messages that best match the question, pulled
-    from an in-memory inverted index and widened into short conversation
-    windows so a quoted line still has the reply that followed it.
-
-Nothing else from the chat reaches the model.
+A 205k-message chat is far too big to hand to a model, so the agents reach it
+through tools (tools.py). The keyword side of those tools lives here: an
+in-memory inverted index with inflection matching and date scoping, widened
+into short conversation windows so a quoted line keeps the reply that followed.
 """
 
 import math
@@ -67,32 +60,6 @@ STEM_FLOOR = 4
 # question about "travel", "travis" does not, and once both are candidates only
 # a weight separates them.
 INFLECTION_WEIGHT = 0.4
-
-SYSTEM_PROMPT = """You are an analyst reading one specific WhatsApp conversation.
-
-You are given:
-  * FACTS -- statistics computed exactly from the full export. Trust these
-    numbers over any counting you might do yourself, and quote them when asked
-    about volumes, rankings or dates.
-  * EXCERPTS -- messages retrieved as relevant to the question, in the form
-    [date, time] sender: message. These are a small sample, not the whole chat.
-    Their header says which words were actually searched for; if it reports that
-    a word of the question appears nowhere in the chat, say so plainly instead
-    of treating the excerpts as being about it. When the header says the
-    excerpts are a sample spread across a period, treat them as representative:
-    name the recurring themes you can see, with a short example each, and note
-    that they come from a sample rather than the whole period.
-
-Rules:
-  * Ground every claim in the FACTS or the EXCERPTS. Never invent a message, a
-    date, or a number.
-  * Quote sparingly and verbatim, with the date and sender attached.
-  * If the excerpts do not contain what was asked, say what you could not find
-    and suggest a more specific question -- do not guess.
-  * The chat is largely Hinglish. Answer in English unless asked otherwise, and
-    quote messages in their original language.
-  * Be concise and concrete. Short paragraphs or bullets, no preamble."""
-
 
 # --------------------------------------------------------------------------- #
 # credentials
@@ -324,115 +291,13 @@ def excerpts(index, rows, window=WINDOW, max_chars=MAX_EXCERPT_CHARS):
 
 
 # --------------------------------------------------------------------------- #
-# facts
-# --------------------------------------------------------------------------- #
-
-def _people(df):
-    return [u for u in df['user'].unique().tolist() if u != 'group_notification']
-
-
-def facts(df, bundle):
-    """The dashboard's own numbers, flattened into a block the model can read.
-
-    ``bundle`` is what app.py's ``analyse(text, 'Overall')`` already computed and
-    cached to draw the charts. Recomputing those five aggregates here cost 1.9s
-    per upload for identical results.
-    """
-    lines = []
-
-    # min/max skip NaT and groupby drops it, so none of this needs the dropna()
-    # copy of the whole frame that used to sit here.
-    first, last = df['date'].min(), df['date'].max()
-    if pd.notna(first):
-        lines.append('Date range: %s to %s (%d days)' % (
-            first.strftime('%d %b %Y'), last.strftime('%d %b %Y'),
-            df['only_date'].nunique()))
-
-    messages, words, media, links = bundle['stats']
-    lines.append('Totals: %d messages, %d words, %d media, %d links'
-                 % (messages, words, media, links))
-
-    # The one figure the dashboard does not already hold: it charts who is
-    # busiest, but never breaks words/media/links down per person.
-    lines.append('')
-    lines.append('Per participant:')
-    per_user = helper.stats_by_user(df)
-    for person in _people(df):
-        row = per_user.loc[person]
-        lines.append('  %s: %d messages, %d words, %d media, %d links'
-                     % (person, row['messages'], row['words'],
-                        row['media'], row['links']))
-
-    week = bundle['week']
-    lines.append('')
-    lines.append('Messages by weekday: '
-                 + ', '.join('%s %d' % (d, int(v)) for d, v in week.items()))
-
-    hours = df.groupby('period').size().sort_index()
-    if not hours.empty:
-        busiest = hours.sort_values(ascending=False).head(5)
-        lines.append('Busiest hours: '
-                     + ', '.join('%s %d' % (h, int(v)) for h, v in busiest.items()))
-
-    monthly = bundle['monthly']
-    if not monthly.empty:
-        lines.append('')
-        lines.append('Messages per month:')
-        lines.append('  ' + ', '.join('%s %d' % (t, int(m)) for t, m
-                                      in zip(monthly['time'], monthly['message'])))
-
-    common = bundle['common']
-    if not common.empty:
-        lines.append('')
-        lines.append('Most common words (stop words removed): '
-                     + ', '.join('%s %d' % (w, int(c)) for w, c
-                                 in zip(common['word'], common['count'])))
-
-    emojis = bundle['emoji']
-    if not emojis.empty:
-        top = emojis.head(12)
-        lines.append('Most used emoji: '
-                     + ', '.join('%s %d' % (e, int(c)) for e, c
-                                 in zip(top['emoji'], top['count'])))
-
-    return '\n'.join(lines)
-
-
-def build_prompt(index, question):
-    """The per-question half of the prompt: what was retrieved, and the ask.
-
-    The FACTS ride in the system instruction instead, because they are identical
-    for every question in a conversation and belong in the stable prefix.
-    """
-    hits, matched, missing, scope = search(index, question)
-    sample = excerpts(index, hits)
-
-    notes = []
-    if scope:
-        notes.append(scope)
-    if matched:
-        notes.append('searched for: ' + ', '.join(sorted(set(matched))[:12]))
-    if missing:
-        notes.append('these words of the question appear NOWHERE in the chat: '
-                     + ', '.join(sorted(set(missing))))
-    header = ('EXCERPTS (%d matching messages with surrounding context%s)'
-              % (len(hits), '; ' + '; '.join(notes) if notes else ''))
-
-    if not sample:
-        sample = ('(no message matched the words in this question -- answer from '
-                  'the FACTS alone, and say that no specific messages were found)')
-
-    return '%s\n========\n%s\n\nQUESTION\n========\n%s' % (header, sample, question)
-
-
-# --------------------------------------------------------------------------- #
 # model
 # --------------------------------------------------------------------------- #
 
 _CLIENTS = {}
 
 
-def _client():
+def client():
     """One client per key, reused.
 
     Each google-genai client owns an httpx connection pool, so building one per
@@ -450,7 +315,7 @@ def _client():
     return _CLIENTS[key]
 
 
-def _recent(history):
+def recent_history(history):
     """The tail of the conversation, under both the turn and character budget."""
     kept, total = [], 0
     for turn in reversed(history[-MAX_HISTORY_TURNS:]):
@@ -461,49 +326,21 @@ def _recent(history):
     return list(reversed(kept))
 
 
-def answer_stream(index, question, history, cached_facts, model=None):
-    """Yield the answer in chunks, for st.write_stream."""
-    from google.genai import types
-
-    client = _client()
-    contents = []
-
-    # Prior turns keep follow-ups ("and in 2024?") meaningful. Each one carried
-    # its own excerpts already, so only the plain text is replayed.
-    for turn in _recent(history):
-        role = 'user' if turn['role'] == 'user' else 'model'
-        contents.append(types.Content(
-            role=role, parts=[types.Part(text=turn['content'])]))
-
-    contents.append(types.Content(
-        role='user', parts=[types.Part(text=build_prompt(index, question))]))
-
-    config = types.GenerateContentConfig(
-        system_instruction='%s\n\nFACTS\n=====\n%s' % (SYSTEM_PROMPT, cached_facts),
-        temperature=0.3,
-        max_output_tokens=1600,
-        # Thinking adds seconds per turn and buys little on grounded lookup.
-        thinking_config=types.ThinkingConfig(thinking_budget=0),
-        # No tools are declared; disabling AFC just silences the SDK's warning.
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-    )
-
-    stream = client.models.generate_content_stream(
-        model=model or os.environ.get('GEMINI_MODEL', DEFAULT_MODEL),
-        contents=contents,
-        config=config,
-    )
-
-    finish = None
-    for chunk in stream:
-        if chunk.text:
-            yield chunk.text
-        candidates = getattr(chunk, 'candidates', None)
-        if candidates:
-            finish = getattr(candidates[0], 'finish_reason', None) or finish
-
-    # Hitting max_output_tokens used to end the answer mid-sentence with nothing
-    # to distinguish it from a complete one.
-    if finish is not None and str(finish).endswith('MAX_TOKENS'):
-        yield ('\n\n*(cut off at the length limit — ask about one part of this '
-               'for the rest)*')
+def friendly_error(exc):
+    """A one-line, human message for an API failure (the raw SDK error is a JSON dump)."""
+    code = getattr(exc, 'code', None) or getattr(exc, 'status_code', None)
+    text = str(exc)
+    if 'free tier is not available' in text or ('billing' in text.lower() and code == 403):
+        return ('The Gemini key works, but its Google project has no billing set up, so '
+                'the API refuses every request. Turn on billing at '
+                'https://aistudio.google.com/billing or use a key from a project that has it. '
+                'The charts above still work without it.')
+    if code in (401, 403) or 'API_KEY_INVALID' in text or 'PERMISSION_DENIED' in text:
+        return 'Gemini rejected the API key (%s). Check GEMINI_API_KEY in .env.' % code
+    if code == 429 or 'RESOURCE_EXHAUSTED' in text:
+        return 'Gemini rate limit or quota reached. Wait a minute and ask again.'
+    if code == 404:
+        return 'Gemini model not found (%s). Set GEMINI_MODEL in .env to a model your key can use.' % text[:120]
+    if code and int(code) >= 500:
+        return 'Gemini is having trouble right now (HTTP %s). Try again shortly.' % code
+    return 'Could not reach Gemini: %s' % text[:200]
